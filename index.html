@@ -55,9 +55,9 @@ const LANE_KEYS = ["D", "F", "J", "K"];
 const SHEEP_NAMES = ["小咩", "阿毛", "捲捲", "雲朵"];
 
 const DIFFS = {
-  easy:   { label:"簡單", approach:2.0,  perfect:0.085, good:0.17,  desc:"跟著大拍剪，第一次玩選這個" },
-  normal: { label:"普通", approach:1.65, perfect:0.070, good:0.145, desc:"八分音符跑起來了" },
-  hard:   { label:"困難", approach:1.35, perfect:0.055, good:0.120, desc:"十六分連剪，手指熱身好再來" }
+  easy:   { label:"簡單", approach:2.0,  perfect:0.090, good:0.180,  desc:"跟著大拍剪，第一次玩選這個" },
+  normal: { label:"普通", approach:1.65, perfect:0.075, good:0.160, desc:"八分音符跑起來了" },
+  hard:   { label:"困難", approach:1.45, perfect:0.065, good:0.145, desc:"十六分連剪，手指熱身好再來" }
 };
 let difficulty = "easy";
 
@@ -67,6 +67,7 @@ let notes = [];                // {time, lane, hit, judged, result}
 let particles = [];
 let popups = [];               // 判定文字 {text,color,x,y,t}
 let laneFlash = [0,0,0,0];     // 按鍵閃光計時
+let inputBuffer = [null,null,null,null]; // 稍早按下的輸入緩衝（歌曲時間）
 let sheepState = [];           // 每隻羊 {bounce, wool, dizzy, happy}
 let score, combo, maxCombo, counts, fever, feverOn, feverTimer;
 let startCtxTime = 0;          // 歌曲在 AudioContext 時間軸的起點
@@ -93,13 +94,18 @@ function mulberry32(seed){
 function buildChart(diff){
   const rand = mulberry32(diff === "easy" ? 20270115 : diff === "normal" ? 112233 : 445566);
   const chart = [];
-  let lastLane = -1, sameCount = 0;
-  function pickLane(){
-    let lane;
-    do { lane = Math.floor(rand() * LANES); }
-    while (lane === lastLane && sameCount >= 2);
+  let lastLane = -1, sameCount = 0, lastStep = -99;
+  function pickLane(step){
+    let lane, guard = 0;
+    do {
+      lane = Math.floor(rand() * LANES);
+      guard++;
+    } while (guard < 40 && (
+      (lane === lastLane && sameCount >= 2) ||          // 同軌最多連兩顆
+      (lane === lastLane && step - lastStep <= 1)       // 相鄰十六分不准同軌
+    ));
     sameCount = (lane === lastLane) ? sameCount + 1 : 0;
-    lastLane = lane;
+    lastLane = lane; lastStep = step;
     return lane;
   }
   // 段落：0-1 前奏(無音符) 2-9 主歌 10-17 副歌 18-21 間奏(稀疏) 22-29 副歌 30-32 結尾 33 尾奏
@@ -123,13 +129,13 @@ function buildChart(diff){
     }
     steps.sort((a,b)=>a-b);
     for (const s of steps){
-      chart.push({ time:(bar*16 + s) * STEP, lane:pickLane(), hit:false, judged:false, result:null });
+      chart.push({ time:(bar*16 + s) * STEP, lane:pickLane(bar*16 + s), hit:false, judged:false, result:null });
     }
     // 副歌最後一小節加一個雙押（普通/困難）
     if (diff !== "easy" && (bar === 17 || bar === 29)){
       // 在第 12 步的既有音符之外再加一顆，形成雙押（避免同軌重疊）
       const t12 = (bar*16 + 12) * STEP;
-      const used = new Set(chart.filter(n => n.time === t12).map(n => n.lane));
+      const used = new Set(chart.filter(n => Math.abs(n.time - t12) <= STEP + 0.001).map(n => n.lane));
       const free = [0,1,2,3].filter(l => !used.has(l));
       if (free.length){
         const lane = free[Math.floor(rand() * free.length)];
@@ -291,6 +297,7 @@ function startGame(diff){
   counts = { perfect:0, good:0, miss:0 };
   fever = 0; feverOn = false; feverTimer = 0;
   laneFlash = [0,0,0,0];
+  inputBuffer = [null,null,null,null];
   resetSheep();
   startCtxTime = AC.currentTime + 0.35;
   nextStep = 0; nextStepTime = startCtxTime;
@@ -339,20 +346,25 @@ function finishGame(){
   }
 }
 
-function pressLane(lane){
+function pressLane(lane, evtStamp, bufferedAt){
   if (screen !== "playing") return;
   laneFlash[lane] = 0.16;
-  const now = songTime();
+  // 用事件發生時間而非處理時間，消除輸入延遲造成的判定偏移
+  let now = songTime();
+  if (bufferedAt != null) now = bufferedAt;
+  else if (evtStamp) now -= Math.max(0, (performance.now() - evtStamp) / 1000);
   const d = DIFFS[difficulty];
+  const win = d.good + (bufferedAt != null ? 0.10 : 0);
   let bestNote = null, bestAbs = Infinity;
   for (const n of notes){
     if (n.lane !== lane || n.judged) continue;
     const dt = Math.abs(n.time - now);
     if (dt < bestAbs){ bestAbs = dt; bestNote = n; }
-    if (n.time - now > d.good) break;
+    if (n.time - now > win) break;
   }
   const sh = sheepState[lane];
-  if (bestNote && bestAbs <= d.good){
+  if (bestNote && bestAbs <= win){
+    inputBuffer[lane] = null;
     bestNote.judged = true; bestNote.hit = true;
     const perfect = bestAbs <= d.perfect;
     bestNote.result = perfect ? "perfect" : "good";
@@ -374,11 +386,16 @@ function pressLane(lane){
         color: i % 3 ? "#ffffff" : LANE_COLORS[lane] });
     }
   } else {
-    // 空剪：小懲罰，斷連擊
-    if (combo >= 10) popups.push({ text:"空剪…", color:"#ffb3ab", x:LANE_X[lane], y:JUDGE_Y - 96, t:0 });
-    combo = 0;
+    // 空剪不扣連擊；若下一顆音符快到了，先緩衝這次輸入，進判定窗自動吃掉
     sh.bounce = 0.5;
     shearSfx(false);
+    if (bufferedAt == null){
+      for (const n of notes){
+        if (n.lane !== lane || n.judged || n.time <= now) continue;
+        if (n.time - now <= d.good + 0.10) inputBuffer[lane] = now;
+        break;
+      }
+    }
   }
 }
 
@@ -398,6 +415,19 @@ function update(dt){
   if (screen !== "playing") return;
   const now = songTime();
   const d = DIFFS[difficulty];
+  for (let lane = 0; lane < LANES; lane++){
+    const buf = inputBuffer[lane];
+    if (buf == null) continue;
+    if (now - buf > 0.18){ inputBuffer[lane] = null; continue; }
+    for (const n of notes){
+      if (n.lane !== lane || n.judged || n.time <= buf) continue;
+      if (now >= n.time - d.good && n.time - buf <= d.good + 0.10){
+        inputBuffer[lane] = null;
+        pressLane(lane, null, buf);
+      }
+      break;
+    }
+  }
   for (const n of notes){
     if (!n.judged && now - n.time > d.good){
       n.judged = true; n.result = "miss"; counts.miss++;
@@ -767,7 +797,7 @@ window.addEventListener("keydown", e => {
   if (screen === "playing"){
     if (e.code === "KeyP" || e.code === "Escape"){ pauseGame(); return; }
     const lane = KEY_LANE[e.code];
-    if (lane !== undefined) pressLane(lane);
+    if (lane !== undefined) pressLane(lane, e.timeStamp);
     return;
   }
   if (screen === "paused"){
@@ -780,14 +810,12 @@ window.addEventListener("keydown", e => {
   }
 });
 
-function canvasPos(evt){
+function canvasPos(clientX, clientY){
   const rect = canvas.getBoundingClientRect();
-  const cx = (evt.touches ? evt.touches[0].clientX : evt.clientX);
-  const cy = (evt.touches ? evt.touches[0].clientY : evt.clientY);
-  return { x:(cx - rect.left) / rect.width * W, y:(cy - rect.top) / rect.height * H };
+  return { x:(clientX - rect.left) / rect.width * W, y:(clientY - rect.top) / rect.height * H };
 }
-function handleTap(evt){
-  const pos = canvasPos(evt);
+function handleTap(evt, clientX, clientY){
+  const pos = canvasPos(clientX, clientY);
   for (const b of buttons){
     if (pos.x >= b.x && pos.x <= b.x + b.w && pos.y >= b.y && pos.y <= b.y + b.h){
       if (b.id.startsWith("diff:")) startGame(b.id.slice(5));
@@ -799,12 +827,15 @@ function handleTap(evt){
   }
   if (screen === "playing"){
     for (let i = 0; i < LANES; i++){
-      if (Math.abs(pos.x - LANE_X[i]) <= LANE_W / 2 + 6){ pressLane(i); return; }
+      if (Math.abs(pos.x - LANE_X[i]) <= LANE_W / 2 + 6){ pressLane(i, evt.timeStamp); return; }
     }
   }
 }
-canvas.addEventListener("mousedown", handleTap);
-canvas.addEventListener("touchstart", e => { e.preventDefault(); handleTap(e); }, { passive:false });
+canvas.addEventListener("mousedown", e => handleTap(e, e.clientX, e.clientY));
+canvas.addEventListener("touchstart", e => {
+  e.preventDefault();
+  for (const t of e.changedTouches) handleTap(e, t.clientX, t.clientY);
+}, { passive:false });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden && screen === "playing") pauseGame();
 });
