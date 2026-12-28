@@ -1,2 +1,26 @@
-# sheep-shearing-rhythm
-剪羊毛節奏祭 Sheep Shearing Rhythm — 東吳大學生成式 AI 遊戲期末作品（主題：羊）
+# 剪羊毛節奏祭 Sheep Shearing Rhythm
+
+東吳大學《生成式 AI 遊戲》期末作品，主題：羊。
+
+四隻羊各守一軌，羊毛球落到剪刀圈時按下對應按鍵剪毛。
+音樂為原創爵士放克，由 WebAudio 即時合成，無外部素材。
+
+## 玩法
+
+- 鍵盤：`D` `F` `J` `K`（或方向鍵 ← ↓ ↑ →）
+- 手機／平板：直接點軌道
+- `P` 暫停、`M` 靜音
+- 三種難度：簡單／普通／困難，約 73 秒一局
+- PERFECT／GOOD／MISS 判定、連擊、FEVER 雙倍分、結算評級 S～C、最高分紀錄
+
+## 技術
+
+- 純 HTML5 Canvas + JavaScript，單一 `index.html`，零外部素材
+- WebAudio 音訊排程：鼓、貝斯、和弦、主旋律即時合成（112 BPM）
+- 譜面以固定種子程序生成，判定窗依難度調整
+- AI 協助開發（程式、譜面與音訊合成皆由 AI 生成後人工確認）
+
+## 執行
+
+直接用瀏覽器開啟 `index.html`，或部署至 GitHub Pages / itch.io 即可遊玩。
+建議開聲音玩。

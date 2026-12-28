@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>剪羊毛節奏祭 | Sheep Shearing Rhythm</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#1d2b1f;
+    font-family:"Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif; }
+  #wrap { width:100%; height:100%; display:flex; align-items:center; justify-content:center;
+    background:radial-gradient(ellipse at 50% 35%, #2e4a33 0%, #1d2b1f 70%); }
+  canvas { display:block; touch-action:none; -webkit-tap-highlight-color:transparent;
+    box-shadow:0 18px 60px rgba(0,0,0,.55); border-radius:10px; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="640"></canvas></div>
+<script>
+"use strict";
+/* ============================================================
+   剪羊毛節奏祭 Sheep Shearing Rhythm
+   四軌節奏遊戲：羊毛球落到羊身上時按下對應按鍵剪毛。
+   音樂全部由 WebAudio 即時合成（原創爵士放克 loop），無外部素材。
+   ============================================================ */
+const W = 960, H = 640;
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+function fitCanvas(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width  = Math.floor(W * scale) + "px";
+  canvas.style.height = Math.floor(H * scale) + "px";
+  canvas.width  = W * dpr;
+  canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", fitCanvas);
+fitCanvas();
+
+/* ---------------- 基本設定 ---------------- */
+const BPM = 112;
+const BEAT = 60 / BPM;          // 每拍秒數
+const STEP = BEAT / 4;          // 十六分音符
+const TOTAL_BARS = 34;          // 全曲小節數（約 73 秒）
+const SONG_LEN = TOTAL_BARS * 4 * BEAT;
+const LANES = 4;
+const LANE_X = [300, 420, 540, 660];      // 每軌中心 x
+const LANE_W = 116;
+const JUDGE_Y = 498;                       // 判定線 y
+const NOTE_TOP = 64;                       // 音符出現 y
+const LANE_COLORS = ["#ff8fa3", "#ffd166", "#7bd88f", "#6ec6ff"];
+const LANE_KEYS = ["D", "F", "J", "K"];
+const SHEEP_NAMES = ["小咩", "阿毛", "捲捲", "雲朵"];
+
+const DIFFS = {
+  easy:   { label:"簡單", approach:2.0,  perfect:0.085, good:0.17,  desc:"跟著大拍剪，第一次玩選這個" },
+  normal: { label:"普通", approach:1.65, perfect:0.070, good:0.145, desc:"八分音符跑起來了" },
+  hard:   { label:"困難", approach:1.35, perfect:0.055, good:0.120, desc:"十六分連剪，手指熱身好再來" }
+};
+let difficulty = "easy";
+
+/* ---------------- 狀態 ---------------- */
+let screen = "menu";           // menu | playing | paused | result
+let notes = [];                // {time, lane, hit, judged, result}
+let particles = [];
+let popups = [];               // 判定文字 {text,color,x,y,t}
+let laneFlash = [0,0,0,0];     // 按鍵閃光計時
+let sheepState = [];           // 每隻羊 {bounce, wool, dizzy, happy}
+let score, combo, maxCombo, counts, fever, feverOn, feverTimer;
+let startCtxTime = 0;          // 歌曲在 AudioContext 時間軸的起點
+let schedTimer = null, nextStep = 0, nextStepTime = 0;
+let muted = false;
+let resultData = null;
+let menuT = 0;
+
+function resetSheep(){
+  sheepState = LANE_COLORS.map((c,i)=>({ bounce:0, wool:0.75, dizzy:0, happy:0, phase:i*1.7 }));
+}
+resetSheep();
+
+/* ---------------- 譜面生成（固定種子，每次一樣） ---------------- */
+function mulberry32(seed){
+  return function(){
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function buildChart(diff){
+  const rand = mulberry32(diff === "easy" ? 20270115 : diff === "normal" ? 112233 : 445566);
+  const chart = [];
+  let lastLane = -1, sameCount = 0;
+  function pickLane(){
+    let lane;
+    do { lane = Math.floor(rand() * LANES); }
+    while (lane === lastLane && sameCount >= 2);
+    sameCount = (lane === lastLane) ? sameCount + 1 : 0;
+    lastLane = lane;
+    return lane;
+  }
+  // 段落：0-1 前奏(無音符) 2-9 主歌 10-17 副歌 18-21 間奏(稀疏) 22-29 副歌 30-32 結尾 33 尾奏
+  for (let bar = 2; bar < 33; bar++){
+    const chorus = (bar >= 10 && bar < 18) || (bar >= 22 && bar < 30);
+    const bridge = (bar >= 18 && bar < 22);
+    let steps = [];
+    if (diff === "easy"){
+      steps = bridge ? [0, 8] : [0, 4, 8, 12];
+      if (chorus && bar % 2 === 1) steps.push(14);
+      if (!bridge && bar % 4 === 3) steps.push(6);
+    } else if (diff === "normal"){
+      steps = bridge ? [0, 4, 8, 12] : [0, 2, 4, 6, 8, 10, 12, 14];
+      if (!chorus && !bridge) steps = steps.filter(s => s % 4 !== 2 || rand() < 0.5);
+      if (chorus && bar % 2 === 1) steps.push(15);
+    } else {
+      steps = bridge ? [0, 2, 4, 8, 10, 12]
+                     : [0, 2, 3, 4, 6, 8, 10, 11, 12, 14];
+      if (chorus) steps.push(7, 15);
+      if (bar % 4 === 3) steps.push(13);
+    }
+    steps.sort((a,b)=>a-b);
+    for (const s of steps){
+      chart.push({ time:(bar*16 + s) * STEP, lane:pickLane(), hit:false, judged:false, result:null });
+    }
+    // 副歌最後一小節加一個雙押（普通/困難）
+    if (diff !== "easy" && (bar === 17 || bar === 29)){
+      // 在第 12 步的既有音符之外再加一顆，形成雙押（避免同軌重疊）
+      const t12 = (bar*16 + 12) * STEP;
+      const used = new Set(chart.filter(n => n.time === t12).map(n => n.lane));
+      const free = [0,1,2,3].filter(l => !used.has(l));
+      if (free.length){
+        const lane = free[Math.floor(rand() * free.length)];
+        chart.push({ time:t12, lane, hit:false, judged:false, result:null });
+      }
+    }
+  }
+  chart.sort((a,b)=>a.time-b.time);
+  return chart;
+}
+
+/* ---------------- 音訊 ---------------- */
+let AC = null, masterGain = null, noiseBuf = null;
+function initAudio(){
+  if (AC) return;
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  masterGain = AC.createGain();
+  masterGain.gain.value = muted ? 0 : 0.9;
+  const comp = AC.createDynamicsCompressor();
+  masterGain.connect(comp); comp.connect(AC.destination);
+  noiseBuf = AC.createBuffer(1, AC.sampleRate * 1, AC.sampleRate);
+  const d = noiseBuf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+}
+const mf = m => 440 * Math.pow(2, (m - 69) / 12);   // MIDI -> Hz
+
+function env(gainNode, t, peak, dur){
+  gainNode.gain.setValueAtTime(0.0001, t);
+  gainNode.gain.exponentialRampToValueAtTime(peak, t + 0.005);
+  gainNode.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+}
+function kick(t){
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.frequency.setValueAtTime(150, t);
+  o.frequency.exponentialRampToValueAtTime(45, t + 0.12);
+  env(g, t, 0.9, 0.16);
+  o.connect(g); g.connect(masterGain); o.start(t); o.stop(t + 0.2);
+}
+function snare(t){
+  const src = AC.createBufferSource(); src.buffer = noiseBuf;
+  const f = AC.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = 1800; f.Q.value = 0.8;
+  const g = AC.createGain(); env(g, t, 0.5, 0.13);
+  src.connect(f); f.connect(g); g.connect(masterGain); src.start(t); src.stop(t + 0.16);
+  const o = AC.createOscillator(); o.frequency.value = 190;
+  const g2 = AC.createGain(); env(g2, t, 0.25, 0.07);
+  o.connect(g2); g2.connect(masterGain); o.start(t); o.stop(t + 0.09);
+}
+function hat(t, open, accent){
+  const src = AC.createBufferSource(); src.buffer = noiseBuf;
+  const f = AC.createBiquadFilter(); f.type = "highpass"; f.frequency.value = 7500;
+  const g = AC.createGain(); env(g, t, accent ? 0.22 : 0.12, open ? 0.28 : 0.05);
+  src.connect(f); f.connect(g); g.connect(masterGain); src.start(t); src.stop(t + 0.32);
+}
+function bassNote(t, midi, dur){
+  const o = AC.createOscillator(); o.type = "triangle"; o.frequency.value = mf(midi);
+  const o2 = AC.createOscillator(); o2.type = "sine"; o2.frequency.value = mf(midi - 12);
+  const f = AC.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 900;
+  const g = AC.createGain(); env(g, t, 0.42, dur);
+  o.connect(f); o2.connect(f); f.connect(g); g.connect(masterGain);
+  o.start(t); o.stop(t + dur + 0.05); o2.start(t); o2.stop(t + dur + 0.05);
+}
+function chordStab(t, midis){
+  for (const m of midis){
+    const o = AC.createOscillator(); o.type = "triangle"; o.frequency.value = mf(m);
+    const g = AC.createGain(); env(g, t, 0.10, 0.34);
+    o.connect(g); g.connect(masterGain); o.start(t); o.stop(t + 0.4);
+  }
+}
+function leadNote(t, midi, dur){
+  const o = AC.createOscillator(); o.type = "sine"; o.frequency.value = mf(midi);
+  const vib = AC.createOscillator(); vib.frequency.value = 5.5;
+  const vibG = AC.createGain(); vibG.gain.value = mf(midi) * 0.006;
+  vib.connect(vibG); vibG.connect(o.frequency);
+  const g = AC.createGain();
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.16, t + 0.03);
+  g.gain.setValueAtTime(0.16, t + Math.max(0.03, dur - 0.06));
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(masterGain);
+  o.start(t); o.stop(t + dur + 0.05); vib.start(t); vib.stop(t + dur + 0.05);
+}
+function shearSfx(perfect){
+  if (!AC || !noiseBuf) return;
+  const t = AC.currentTime;
+  const src = AC.createBufferSource(); src.buffer = noiseBuf;
+  const f = AC.createBiquadFilter(); f.type = "highpass"; f.frequency.value = 4200;
+  const g = AC.createGain(); env(g, t, perfect ? 0.30 : 0.20, 0.07);
+  src.connect(f); f.connect(g); g.connect(masterGain); src.start(t); src.stop(t + 0.1);
+  if (perfect) leadNote(t, 93, 0.16);   // 亮晶晶的一聲
+}
+function missSfx(){
+  if (!AC || !masterGain) return;
+  const t = AC.currentTime;
+  const o = AC.createOscillator(); o.type = "sine";
+  o.frequency.setValueAtTime(160, t);
+  o.frequency.exponentialRampToValueAtTime(80, t + 0.18);
+  const g = AC.createGain(); env(g, t, 0.22, 0.2);
+  o.connect(g); g.connect(masterGain); o.start(t); o.stop(t + 0.24);
+}
+
+/* 和弦進行 Am7 - Dm7 - G7 - Cmaj7（每小節一個） */
+const PROG = [
+  { root:45, chord:[57,60,64,67] },   // Am7
+  { root:50, chord:[57,60,65,69] },   // Dm7
+  { root:43, chord:[59,62,65,71] },   // G7
+  { root:48, chord:[59,60,64,67] }    // Cmaj7
+];
+const BASS_PAT = [0,-1,-1,12, -1,-1,0,-1, -1,7,-1,0, -1,-1,10,-1];
+const LEAD_BARS = { 10:[69,72,76], 11:[74,72], 12:[69,72,76,79], 13:[76,74],
+                    14:[72,76,81], 15:[79,76], 16:[74,72,69], 17:[72],
+                    22:[69,72,76], 23:[74,72], 24:[69,72,76,79], 25:[81,79],
+                    26:[76,79,81], 27:[79,76], 28:[74,76,72], 29:[69] };
+
+function scheduleStep(step, t){
+  const bar = Math.floor(step / 16), s = step % 16;
+  if (bar >= TOTAL_BARS) return;
+  const p = PROG[bar % 4];
+  const chorus = (bar >= 10 && bar < 18) || (bar >= 22 && bar < 30);
+  const bridge = (bar >= 18 && bar < 22);
+  // 鼓
+  if (s === 0 || s === 8 || (chorus && s === 6)) kick(t);
+  if (bar >= 2 && (s === 4 || s === 12)) snare(t);
+  if (bar >= 1 && s % 2 === 0) hat(t, s === 14 && chorus, s % 4 === 0);
+  if (chorus && s % 2 === 1) hat(t, false, false);
+  // 貝斯
+  const b = BASS_PAT[s];
+  if (bar >= 1 && b >= 0 && !bridge) bassNote(t, p.root + b, STEP * 2.2);
+  if (bridge && (s === 0 || s === 8)) bassNote(t, p.root, BEAT * 1.6);
+  // 和弦
+  if (bar >= 2 && (s === 2 || s === 7 || s === 10)) chordStab(t, p.chord);
+  if (bridge && s === 0) chordStab(t, p.chord);
+  // 主旋律（副歌）
+  const lead = LEAD_BARS[bar];
+  if (lead){
+    const idx = [0,4,8,12].indexOf(s);
+    if (idx >= 0 && idx < lead.length) leadNote(t, lead[idx], BEAT * 0.92);
+  }
+  // 結尾
+  if (bar === 33 && s === 0){ chordStab(t, [57,60,64,69]); bassNote(t, 45, BEAT*3); kick(t); }
+}
+function scheduler(){
+  while (nextStepTime < AC.currentTime + 0.18){
+    scheduleStep(nextStep, nextStepTime);
+    nextStep++; nextStepTime += STEP;
+    if (nextStep >= TOTAL_BARS * 16 + 16) break;
+  }
+}
+
+/* ---------------- 遊戲流程 ---------------- */
+function songTime(){ return AC ? AC.currentTime - startCtxTime : 0; }
+
+function startGame(diff){
+  difficulty = diff;
+  initAudio();
+  if (AC.state === "suspended") AC.resume();
+  notes = buildChart(diff);
+  particles = []; popups = [];
+  score = 0; combo = 0; maxCombo = 0;
+  counts = { perfect:0, good:0, miss:0 };
+  fever = 0; feverOn = false; feverTimer = 0;
+  laneFlash = [0,0,0,0];
+  resetSheep();
+  startCtxTime = AC.currentTime + 0.35;
+  nextStep = 0; nextStepTime = startCtxTime;
+  clearInterval(schedTimer);
+  schedTimer = setInterval(scheduler, 40);
+  scheduler();
+  screen = "playing";
+}
+function pauseGame(){
+  if (screen !== "playing") return;
+  screen = "paused";
+  if (AC) AC.suspend();
+}
+function resumeGame(){
+  if (screen !== "paused") return;
+  screen = "playing";
+  if (AC) AC.resume();
+}
+function quitToMenu(){
+  clearInterval(schedTimer);
+  if (AC && AC.state === "suspended") AC.resume();
+  screen = "menu";
+  resetSheep();
+}
+function finishGame(){
+  clearInterval(schedTimer);
+  const total = notes.length;
+  const acc = total ? (counts.perfect + counts.good * 0.6) / total : 0;
+  let grade = "C";
+  if (acc >= 0.95) grade = "S"; else if (acc >= 0.88) grade = "A";
+  else if (acc >= 0.75) grade = "B";
+  let best = 0, isRecord = false;
+  try {
+    const key = "sheep-rhythm-best-" + difficulty;
+    best = parseInt(localStorage.getItem(key) || "0", 10);
+    if (score > best){ best = score; isRecord = true; localStorage.setItem(key, String(score)); }
+  } catch(e) { best = score; }
+  resultData = { grade, acc, best, isRecord, total };
+  screen = "result";
+  // 結算煙火羊毛
+  for (let i = 0; i < 90; i++){
+    particles.push({ x:120 + Math.random()*720, y:520 + Math.random()*60,
+      vx:(Math.random()-0.5)*260, vy:-220 - Math.random()*260,
+      r:4 + Math.random()*8, life:1.6 + Math.random(), t:0,
+      color:LANE_COLORS[i % 4] });
+  }
+}
+
+function pressLane(lane){
+  if (screen !== "playing") return;
+  laneFlash[lane] = 0.16;
+  const now = songTime();
+  const d = DIFFS[difficulty];
+  let bestNote = null, bestAbs = Infinity;
+  for (const n of notes){
+    if (n.lane !== lane || n.judged) continue;
+    const dt = Math.abs(n.time - now);
+    if (dt < bestAbs){ bestAbs = dt; bestNote = n; }
+    if (n.time - now > d.good) break;
+  }
+  const sh = sheepState[lane];
+  if (bestNote && bestAbs <= d.good){
+    bestNote.judged = true; bestNote.hit = true;
+    const perfect = bestAbs <= d.perfect;
+    bestNote.result = perfect ? "perfect" : "good";
+    counts[bestNote.result]++;
+    combo++; maxCombo = Math.max(maxCombo, combo);
+    const mult = feverOn ? 2 : 1;
+    score += (perfect ? 300 : 100) * mult + Math.min(combo, 50) * 2 * mult;
+    fever = Math.min(100, fever + (perfect ? 4.5 : 2.5));
+    if (!feverOn && fever >= 100){ feverOn = true; feverTimer = 8; }
+    sh.bounce = 1; sh.happy = 0.7; sh.wool = Math.max(0.25, sh.wool - 0.16);
+    shearSfx(perfect);
+    popups.push({ text: perfect ? "PERFECT" : "GOOD",
+      color: perfect ? "#ffd166" : "#a7e8b0",
+      x:LANE_X[lane], y:JUDGE_Y - 96, t:0 });
+    for (let i = 0; i < (perfect ? 16 : 9); i++){
+      particles.push({ x:LANE_X[lane] + (Math.random()-0.5)*50, y:JUDGE_Y - 30,
+        vx:(Math.random()-0.5)*300, vy:-90 - Math.random()*220,
+        r:3.5 + Math.random()*6.5, life:0.8 + Math.random()*0.5, t:0,
+        color: i % 3 ? "#ffffff" : LANE_COLORS[lane] });
+    }
+  } else {
+    // 空剪：小懲罰，斷連擊
+    if (combo >= 10) popups.push({ text:"空剪…", color:"#ffb3ab", x:LANE_X[lane], y:JUDGE_Y - 96, t:0 });
+    combo = 0;
+    sh.bounce = 0.5;
+    shearSfx(false);
+  }
+}
+
+function update(dt){
+  menuT += dt;
+  for (const sh of sheepState){
+    sh.bounce = Math.max(0, sh.bounce - dt * 3.2);
+    sh.happy  = Math.max(0, sh.happy - dt);
+    sh.dizzy  = Math.max(0, sh.dizzy - dt);
+    sh.wool   = Math.min(1, sh.wool + dt * 0.028);   // 羊毛慢慢長回來
+  }
+  for (let i = 0; i < LANES; i++) laneFlash[i] = Math.max(0, laneFlash[i] - dt);
+  particles = particles.filter(p => (p.t += dt) < p.life);
+  for (const p of particles){ p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 520 * dt; p.vx *= (1 - dt*1.4); }
+  popups = popups.filter(p => (p.t += dt) < 0.75);
+
+  if (screen !== "playing") return;
+  const now = songTime();
+  const d = DIFFS[difficulty];
+  for (const n of notes){
+    if (!n.judged && now - n.time > d.good){
+      n.judged = true; n.result = "miss"; counts.miss++;
+      combo = 0; fever = Math.max(0, fever - 9);
+      const sh = sheepState[n.lane];
+      sh.dizzy = 0.8; sh.wool = Math.min(1, sh.wool + 0.3);
+      popups.push({ text:"MISS", color:"#ff8fa3", x:LANE_X[n.lane], y:JUDGE_Y - 96, t:0 });
+      missSfx();
+    }
+    if (n.time - now > 3) break;
+  }
+  if (feverOn){
+    feverTimer -= dt;
+    fever = Math.max(0, feverTimer / 8 * 100);
+    if (feverTimer <= 0){ feverOn = false; fever = 0; }
+  }
+  if (now > SONG_LEN + 1.2) finishGame();
+}
+
+/* ---------------- 繪圖工具 ---------------- */
+function rr(x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function text(str, x, y, size, color, align, weight){
+  ctx.font = (weight || 700) + " " + size + "px 'Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif";
+  ctx.textAlign = align || "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+function circle(x, y, r, color){
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = color; ctx.fill();
+}
+
+/* 畫一隻羊：cx,cy 為身體中心，s 為大小，wool 0~1 羊毛量 */
+function drawSheep(cx, cy, s, wool, faceColor, opts){
+  opts = opts || {};
+  const bounce = opts.bounce || 0;
+  const squash = 1 - bounce * 0.16;
+  const lift = bounce * 16 * s;
+  ctx.save();
+  ctx.translate(cx, cy - lift);
+  ctx.scale(1 + bounce * 0.10, squash);
+  // 腿
+  ctx.fillStyle = "#5b4a42";
+  for (const dx of [-26, -9, 12, 28]){
+    rr(dx * s - 4 * s, 30 * s, 8 * s, 26 * s, 4 * s); ctx.fill();
+  }
+  // 身體羊毛（雲朵狀）
+  const puffR = (17 + wool * 15) * s;
+  const body = [[-34,8],[-18,-12],[2,-18],[22,-12],[36,6],[18,18],[-4,20],[-26,18],[0,2]];
+  ctx.fillStyle = "#ffffff";
+  for (const [dx, dy] of body) circle(dx * s, dy * s, puffR * (0.82 + ((dx*7+dy*13) % 5) * 0.05), "#ffffff");
+  ctx.fillStyle = "rgba(210,222,235,0.55)";
+  for (const [dx, dy] of body) circle(dx * s + 5 * s, dy * s + 9 * s, puffR * 0.55, "rgba(210,222,235,0.5)");
+  ctx.fillStyle = "#ffffff";
+  for (const [dx, dy] of body) circle(dx * s - 3 * s, dy * s - 4 * s, puffR * 0.72, "#ffffff");
+  // 頭
+  const hx = 52 * s, hy = -16 * s;
+  ctx.fillStyle = faceColor;
+  ctx.beginPath(); ctx.ellipse(hx - 16 * s, hy - 8 * s, 13 * s, 7 * s, -0.6, 0, Math.PI * 2); ctx.fill(); // 耳
+  ctx.beginPath(); ctx.ellipse(hx, hy, 21 * s, 25 * s, 0, 0, Math.PI * 2); ctx.fill();
+  // 頭頂羊毛
+  circle(hx - 8 * s, hy - 22 * s, 12 * s, "#ffffff");
+  circle(hx + 7 * s, hy - 24 * s, 13 * s, "#ffffff");
+  circle(hx, hy - 15 * s, 12 * s, "#ffffff");
+  // 眼睛與嘴
+  ctx.strokeStyle = "#3a2e2a"; ctx.fillStyle = "#3a2e2a"; ctx.lineWidth = 2.4 * s; ctx.lineCap = "round";
+  if (opts.dizzy){
+    for (const ex of [-8, 9]){
+      ctx.beginPath();
+      ctx.moveTo(hx + (ex-4)*s, hy - 4*s); ctx.lineTo(hx + (ex+4)*s, hy + 4*s);
+      ctx.moveTo(hx + (ex+4)*s, hy - 4*s); ctx.lineTo(hx + (ex-4)*s, hy + 4*s);
+      ctx.stroke();
+    }
+    ctx.beginPath(); ctx.arc(hx + 1*s, hy + 15*s, 4.5*s, 0, Math.PI*2); ctx.stroke();
+  } else if (opts.happy){
+    for (const ex of [-8, 9]){
+      ctx.beginPath(); ctx.arc(hx + ex*s, hy + 2*s, 5*s, Math.PI*1.08, Math.PI*1.92); ctx.stroke();
+    }
+    ctx.beginPath(); ctx.arc(hx + 1*s, hy + 9*s, 7*s, Math.PI*0.15, Math.PI*0.85); ctx.stroke();
+  } else {
+    circle(hx - 8*s, hy, 3.2*s, "#3a2e2a");
+    circle(hx + 9*s, hy, 3.2*s, "#3a2e2a");
+    circle(hx - 7*s, hy - 1.2*s, 1.1*s, "#ffffff");
+    circle(hx + 10*s, hy - 1.2*s, 1.1*s, "#ffffff");
+    ctx.beginPath(); ctx.arc(hx + 1*s, hy + 10*s, 5.5*s, Math.PI*0.2, Math.PI*0.8); ctx.stroke();
+  }
+  // 腮紅
+  ctx.fillStyle = "rgba(255,150,165,0.55)";
+  ctx.beginPath(); ctx.ellipse(hx - 14*s, hy + 9*s, 5.5*s, 3.5*s, 0, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(hx + 16*s, hy + 9*s, 5.5*s, 3.5*s, 0, 0, Math.PI*2); ctx.fill();
+  // 蝴蝶結（用軌道色）
+  if (opts.bow){
+    ctx.fillStyle = opts.bow;
+    ctx.beginPath(); ctx.moveTo(hx - 2*s, hy - 30*s); ctx.lineTo(hx - 18*s, hy - 38*s); ctx.lineTo(hx - 17*s, hy - 21*s); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(hx - 2*s, hy - 30*s); ctx.lineTo(hx + 14*s, hy - 38*s); ctx.lineTo(hx + 13*s, hy - 21*s); ctx.closePath(); ctx.fill();
+    circle(hx - 2*s, hy - 30*s, 4.5*s, opts.bow);
+  }
+  ctx.restore();
+}
+
+function drawBackground(beatPulse){
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, "#8fd3f4"); sky.addColorStop(0.55, "#cdeffd"); sky.addColorStop(1, "#eaffea");
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  // 太陽
+  const sunR = 40 + beatPulse * 4;
+  circle(862, 78, sunR + 16, "rgba(255,230,150,0.45)");
+  circle(862, 78, sunR, "#ffd93d");
+  // 雲
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  for (let i = 0; i < 4; i++){
+    const cx = ((i * 280 + menuT * (7 + i * 3)) % (W + 220)) - 110;
+    const cy = 52 + i * 34;
+    circle(cx, cy, 26, "rgba(255,255,255,0.92)");
+    circle(cx + 30, cy + 5, 20, "rgba(255,255,255,0.92)");
+    circle(cx - 30, cy + 6, 18, "rgba(255,255,255,0.92)");
+  }
+  // 遠山與草地
+  ctx.fillStyle = "#a8ddb5";
+  ctx.beginPath(); ctx.ellipse(140, 560, 420, 190, 0, Math.PI, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(840, 580, 460, 210, 0, Math.PI, Math.PI * 2); ctx.fill();
+  const grass = ctx.createLinearGradient(0, 470, 0, H);
+  grass.addColorStop(0, "#7ecb6f"); grass.addColorStop(1, "#4e9a4e");
+  ctx.fillStyle = grass; ctx.fillRect(0, 500, W, H - 500);
+  // 柵欄
+  ctx.fillStyle = "#b08968";
+  for (let x = 18; x < W; x += 64) ctx.fillRect(x, 462, 9, 52);
+  ctx.fillRect(0, 474, W, 8); ctx.fillRect(0, 494, W, 8);
+  // 小花
+  const fr = mulberry32(777);
+  for (let i = 0; i < 42; i++){
+    const fx = fr() * W, fy = 522 + fr() * 105;
+    circle(fx, fy, 3, ["#ffffff","#ffd166","#ffafcc"][i % 3]);
+  }
+}
+
+/* ---------------- 按鈕 ---------------- */
+let buttons = [];
+function drawButton(id, x, y, w, h, label, sub, color){
+  buttons.push({ id, x, y, w, h });
+  ctx.save();
+  ctx.shadowColor = "rgba(0,0,0,0.25)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
+  rr(x, y, w, h, 18); ctx.fillStyle = color; ctx.fill();
+  ctx.restore();
+  rr(x, y, w, h, 18); ctx.strokeStyle = "rgba(255,255,255,0.85)"; ctx.lineWidth = 3; ctx.stroke();
+  text(label, x + w/2, y + h/2 - (sub ? 13 : 0), 27, "#ffffff");
+  if (sub) text(sub, x + w/2, y + h/2 + 20, 15, "rgba(255,255,255,0.92)", "center", 500);
+}
+
+/* ---------------- 各畫面 ---------------- */
+function drawMenu(){
+  buttons = [];
+  drawBackground(0.5 + 0.5 * Math.sin(menuT * Math.PI * 2 / BEAT));
+  // 標題
+  ctx.save();
+  ctx.shadowColor = "rgba(46,90,50,0.35)"; ctx.shadowBlur = 0; ctx.shadowOffsetY = 5;
+  text("剪羊毛節奏祭", W/2, 104, 72, "#2e5a32");
+  ctx.restore();
+  text("SHEEP SHEARING RHYTHM", W/2, 152, 19, "#4e7a52", "center", 600);
+  // 主角羊跟著節拍跳
+  const bob = Math.abs(Math.sin(menuT * Math.PI / BEAT));
+  drawSheep(W/2 - 30, 254 - bob * 12, 1.55, 0.9, "#6b5548", { happy:true, bow:"#ff8fa3" });
+  // 玩法說明卡
+  rr(212, 352, 536, 74, 18); ctx.fillStyle = "rgba(255,255,255,0.88)"; ctx.fill();
+  text("羊毛球落到羊身上時，按下對應按鍵剪毛！", W/2, 378, 21, "#33503a");
+  text("鍵盤 D　F　J　K　・　手機直接點軌道　・　P 暫停　M 靜音", W/2, 406, 17, "#5a7a60", "center", 500);
+  // 難度按鈕
+  const defs = [["easy","#58b368"],["normal","#f2a541"],["hard","#e4572e"]];
+  defs.forEach(([key, color], i) => {
+    const d = DIFFS[key];
+    let best = 0;
+    try { best = parseInt(localStorage.getItem("sheep-rhythm-best-" + key) || "0", 10); } catch(e){}
+    drawButton("diff:" + key, 132 + i * 244, 452, 224, 92,
+      d.label, best ? ("最高分 " + best.toLocaleString()) : d.desc, color);
+  });
+  text("原創爵士放克・約 73 秒一局・建議開聲音玩", W/2, 582, 16, "#3d6644", "center", 500);
+  drawParticles();
+}
+
+function drawPlaying(){
+  buttons = [];
+  const now = screen === "paused" ? songTime() : songTime();
+  const beatPhase = ((now / BEAT) % 1 + 1) % 1;
+  const pulse = Math.max(0, 1 - beatPhase * 3);
+  drawBackground(pulse);
+  const d = DIFFS[difficulty];
+
+  // 軌道
+  for (let i = 0; i < LANES; i++){
+    const x = LANE_X[i] - LANE_W/2;
+    ctx.fillStyle = laneFlash[i] > 0 ? "rgba(255,255,255,0.42)" : "rgba(30,60,40,0.20)";
+    rr(x, 44, LANE_W, JUDGE_Y - 44 + 58, 16); ctx.fill();
+    ctx.strokeStyle = LANE_COLORS[i]; ctx.lineWidth = laneFlash[i] > 0 ? 5 : 2.5;
+    rr(x, 44, LANE_W, JUDGE_Y - 44 + 58, 16); ctx.stroke();
+    // 判定圈（跟節拍脈動）
+    ctx.beginPath();
+    ctx.arc(LANE_X[i], JUDGE_Y, 34 + pulse * 4, 0, Math.PI * 2);
+    ctx.strokeStyle = LANE_COLORS[i]; ctx.lineWidth = 4; ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(LANE_X[i], JUDGE_Y, 34, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(255,255,255,0.20)"; ctx.fill();
+    text("✂", LANE_X[i], JUDGE_Y + 1, 26, "#ffffff");
+  }
+
+  // 音符（羊毛球）
+  for (const n of notes){
+    if (n.judged) continue;
+    const remain = n.time - now;
+    if (remain > d.approach) break;
+    if (remain < -d.good) continue;
+    const p = 1 - remain / d.approach;
+    const y = NOTE_TOP + (JUDGE_Y - NOTE_TOP) * p;
+    const r = 17 + p * 15;
+    const x = LANE_X[n.lane];
+    circle(x, y + 5, r, "rgba(90,120,100,0.30)");
+    for (const [dx, dy, s] of [[-0.55,0.1,0.72],[0,-0.42,0.85],[0.55,0.1,0.72],[0,0.28,0.8]]){
+      circle(x + dx * r, y + dy * r, r * s, "#ffffff");
+    }
+    ctx.beginPath(); ctx.arc(x, y, r * 0.62, 0, Math.PI * 2);
+    ctx.strokeStyle = LANE_COLORS[n.lane]; ctx.lineWidth = 4; ctx.stroke();
+    circle(x, y, 4.5, LANE_COLORS[n.lane]);
+  }
+
+  // 四隻羊
+  for (let i = 0; i < LANES; i++){
+    const sh = sheepState[i];
+    const idleBob = Math.abs(Math.sin(now * Math.PI / BEAT + sh.phase)) * 5;
+    drawSheep(LANE_X[i] - 18, 560 - idleBob, 0.78, sh.wool, "#6b5548", {
+      bounce: sh.bounce, happy: sh.happy > 0, dizzy: sh.dizzy > 0, bow: LANE_COLORS[i]
+    });
+    // 按鍵提示
+    rr(LANE_X[i] - 24, 606, 48, 28, 9);
+    ctx.fillStyle = laneFlash[i] > 0 ? LANE_COLORS[i] : "rgba(30,50,36,0.72)"; ctx.fill();
+    text(LANE_KEYS[i], LANE_X[i], 621, 18, "#ffffff");
+  }
+
+  // 左上：分數
+  rr(22, 22, 196, 96, 16); ctx.fillStyle = "rgba(255,255,255,0.88)"; ctx.fill();
+  text("SCORE", 120, 44, 15, "#7a9a80", "center", 600);
+  text(score.toLocaleString(), 120, 76, 34, "#2e5a32");
+  text(DIFFS[difficulty].label + "・" + SHEEP_NAMES.join(" "), 120, 104, 13, "#7a9a80", "center", 500);
+
+  // 右上：進度 + FEVER
+  rr(742, 22, 196, 96, 16); ctx.fillStyle = "rgba(255,255,255,0.88)"; ctx.fill();
+  text("FEVER" + (feverOn ? " ×2!" : ""), 840, 44, 15, feverOn ? "#e4572e" : "#7a9a80", "center", 700);
+  rr(762, 58, 156, 16, 8); ctx.fillStyle = "#e3eee4"; ctx.fill();
+  if (fever > 0){
+    rr(762, 58, 156 * fever / 100, 16, 8);
+    ctx.fillStyle = feverOn ? "#ff7b54" : "#ffd166"; ctx.fill();
+  }
+  text("歌曲進度", 840, 92, 13, "#7a9a80", "center", 500);
+  rr(762, 102, 156, 8, 4); ctx.fillStyle = "#e3eee4"; ctx.fill();
+  rr(762, 102, 156 * Math.min(1, Math.max(0, now / SONG_LEN)), 8, 4);
+  ctx.fillStyle = "#58b368"; ctx.fill();
+
+  // 連擊
+  if (combo >= 2){
+    const pop = 1 + pulse * 0.06;
+    ctx.save(); ctx.translate(120, 196); ctx.scale(pop, pop);
+    text(combo + "", 0, 0, 52, feverOn ? "#ff7b54" : "#2e5a32");
+    text("COMBO", 0, 40, 16, "#5a7a60", "center", 700);
+    ctx.restore();
+  }
+  // 前奏提示
+  if (now < 2 * 4 * BEAT){
+    const n = Math.ceil((2 * 4 * BEAT - now) / BEAT);
+    text("準備剪毛… " + Math.min(4, Math.max(1, n)), W/2, 150, 34, "#2e5a32");
+  }
+  if (muted) text("🔇 已靜音（M 開聲音）", 840, 140, 15, "#5a7a60", "center", 500);
+
+  drawPopups();
+  drawParticles();
+
+  if (screen === "paused"){
+    ctx.fillStyle = "rgba(20,35,24,0.62)"; ctx.fillRect(0, 0, W, H);
+    text("暫停中", W/2, 238, 54, "#ffffff");
+    text("羊毛不會跑掉，休息一下", W/2, 288, 20, "rgba(255,255,255,0.85)", "center", 500);
+    drawButton("resume", W/2 - 150, 330, 300, 72, "繼續剪（P）", null, "#58b368");
+    drawButton("quit",   W/2 - 150, 420, 300, 72, "回主選單", null, "#8a9a8d");
+  }
+}
+
+function drawResult(){
+  buttons = [];
+  drawBackground(0.6);
+  const r = resultData;
+  rr(252, 62, 456, 470, 26); ctx.fillStyle = "rgba(255,255,255,0.94)"; ctx.fill();
+  ctx.strokeStyle = "#58b368"; ctx.lineWidth = 4; rr(252, 62, 456, 470, 26); ctx.stroke();
+  text("剪毛完成！", W/2, 112, 40, "#2e5a32");
+  // 評級
+  const gradeColor = { S:"#f2a541", A:"#58b368", B:"#6ec6ff", C:"#9aa79c" }[r.grade];
+  circle(W/2, 206, 56, gradeColor);
+  circle(W/2, 206, 48, "#ffffff");
+  text(r.grade, W/2, 208, 58, gradeColor);
+  text(score.toLocaleString() + " 分", W/2, 292, 38, "#2e5a32");
+  if (r.isRecord) text("★ 新紀錄！ ★", W/2, 330, 20, "#e4572e");
+  const rows = [
+    ["PERFECT", counts.perfect, "#f2a541"],
+    ["GOOD", counts.good, "#58b368"],
+    ["MISS", counts.miss, "#ff8fa3"],
+    ["最大連擊", maxCombo, "#2e5a32"],
+    ["準確率", (r.acc * 100).toFixed(1) + "%", "#2e5a32"],
+    ["歷史最高（" + DIFFS[difficulty].label + "）", r.best.toLocaleString(), "#7a9a80"]
+  ];
+  rows.forEach(([label, val, color], i) => {
+    const y = 366 + i * 27;
+    text(label, W/2 - 150, y, 18, "#5a7a60", "left", 500);
+    text(String(val), W/2 + 150, y, 19, color, "right");
+  });
+  drawSheep(128, 505, 1.05, 0.35, "#6b5548", { happy:true, bow:"#ff8fa3" });
+  drawSheep(802, 505, 1.05, 0.35, "#6b5548", { happy:true, bow:"#6ec6ff" });
+  drawButton("retry", W/2 - 262, 552, 252, 66, "再剪一次（R）", null, "#58b368");
+  drawButton("menu",  W/2 + 10,  552, 252, 66, "回主選單", null, "#8a9a8d");
+  drawParticles();
+}
+
+function drawPopups(){
+  for (const p of popups){
+    const a = 1 - p.t / 0.75;
+    ctx.save(); ctx.globalAlpha = a;
+    const scale = p.t < 0.12 ? 0.7 + p.t / 0.12 * 0.45 : 1.15 - (p.t - 0.12) * 0.2;
+    ctx.translate(p.x, p.y - p.t * 46); ctx.scale(scale, scale);
+    ctx.font = "800 27px 'Noto Sans TC',sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.lineWidth = 5; ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.strokeText(p.text, 0, 0);
+    ctx.fillStyle = p.color; ctx.fillText(p.text, 0, 0);
+    ctx.restore();
+  }
+}
+function drawParticles(){
+  for (const p of particles){
+    ctx.save(); ctx.globalAlpha = Math.max(0, 1 - p.t / p.life);
+    circle(p.x, p.y, p.r, p.color);
+    circle(p.x - p.r * 0.4, p.y - p.r * 0.4, p.r * 0.55, "#ffffff");
+    ctx.restore();
+  }
+}
+
+/* ---------------- 輸入 ---------------- */
+const KEY_LANE = { KeyD:0, KeyF:1, KeyJ:2, KeyK:3,
+                   ArrowLeft:0, ArrowDown:1, ArrowUp:2, ArrowRight:3 };
+window.addEventListener("keydown", e => {
+  if (["Space","ArrowLeft","ArrowDown","ArrowUp","ArrowRight"].includes(e.code)) e.preventDefault();
+  if (e.repeat) return;
+  if (e.code === "KeyM"){
+    muted = !muted;
+    if (masterGain) masterGain.gain.value = muted ? 0 : 0.9;
+    return;
+  }
+  if (screen === "menu"){
+    if (e.code === "Digit1") startGame("easy");
+    if (e.code === "Digit2") startGame("normal");
+    if (e.code === "Digit3") startGame("hard");
+    if (e.code === "Enter" || e.code === "Space") startGame(difficulty);
+    return;
+  }
+  if (screen === "playing"){
+    if (e.code === "KeyP" || e.code === "Escape"){ pauseGame(); return; }
+    const lane = KEY_LANE[e.code];
+    if (lane !== undefined) pressLane(lane);
+    return;
+  }
+  if (screen === "paused"){
+    if (e.code === "KeyP" || e.code === "Escape" || e.code === "Enter") resumeGame();
+    return;
+  }
+  if (screen === "result"){
+    if (e.code === "KeyR" || e.code === "Enter" || e.code === "Space") startGame(difficulty);
+    if (e.code === "Escape") quitToMenu();
+  }
+});
+
+function canvasPos(evt){
+  const rect = canvas.getBoundingClientRect();
+  const cx = (evt.touches ? evt.touches[0].clientX : evt.clientX);
+  const cy = (evt.touches ? evt.touches[0].clientY : evt.clientY);
+  return { x:(cx - rect.left) / rect.width * W, y:(cy - rect.top) / rect.height * H };
+}
+function handleTap(evt){
+  const pos = canvasPos(evt);
+  for (const b of buttons){
+    if (pos.x >= b.x && pos.x <= b.x + b.w && pos.y >= b.y && pos.y <= b.y + b.h){
+      if (b.id.startsWith("diff:")) startGame(b.id.slice(5));
+      else if (b.id === "resume") resumeGame();
+      else if (b.id === "quit" || b.id === "menu") quitToMenu();
+      else if (b.id === "retry") startGame(difficulty);
+      return;
+    }
+  }
+  if (screen === "playing"){
+    for (let i = 0; i < LANES; i++){
+      if (Math.abs(pos.x - LANE_X[i]) <= LANE_W / 2 + 6){ pressLane(i); return; }
+    }
+  }
+}
+canvas.addEventListener("mousedown", handleTap);
+canvas.addEventListener("touchstart", e => { e.preventDefault(); handleTap(e); }, { passive:false });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && screen === "playing") pauseGame();
+});
+
+/* ---------------- 主迴圈 ---------------- */
+let lastT = performance.now();
+function frame(t){
+  const dt = Math.min(0.05, (t - lastT) / 1000);
+  lastT = t;
+  update(dt);
+  if (screen === "menu") drawMenu();
+  else if (screen === "result") drawResult();
+  else drawPlaying();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
